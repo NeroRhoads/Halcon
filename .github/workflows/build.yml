@@ -1,0 +1,107 @@
+name: Compilar Halcon
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version de RethinkDNS, p. ej. v0.5.8 (vacio = la mas reciente)"
+        required: false
+        default: ""
+  schedule:
+    # Todos los dias a las 7:07 a. m. hora de Mexico (13:07 UTC)
+    - cron: "7 13 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    outputs:
+      compilar: ${{ steps.r.outputs.compilar }}
+      version: ${{ steps.r.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEDIDA: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "$PEDIDA" ]; then
+            VER="$PEDIDA"
+          else
+            VER=$(gh api repos/celzero/rethink-app/releases/latest --jq .tag_name)
+          fi
+          ANTERIOR=$(cat ultima-version.txt 2>/dev/null || echo ninguna)
+          echo "RethinkDNS: $VER | ultima compilada: $ANTERIOR"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$VER" != "$ANTERIOR" ]; then
+            echo "compilar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compilar=false" >> "$GITHUB_OUTPUT"
+            echo "Sin version nueva, no se compila."
+          fi
+
+  compilar:
+    needs: revisar
+    if: needs.revisar.outputs.compilar == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VER: ${{ needs.revisar.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bajar RethinkDNS
+        run: git clone --depth 1 --branch "$VER" https://github.com/celzero/rethink-app.git original
+
+      - name: Convertir en Halcon
+        run: python3 preparar.py original
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Compilar (variante F-Droid, sin Google)
+        working-directory: original
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleFdroidFullRelease
+
+      - name: Firmar (clave colibri)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          find original/app/build/outputs/apk -name '*.apk' -exec ls -la {} \;
+          APK=$(find original/app/build/outputs/apk -name '*arm64-v8a*.apk' | head -1)
+          if [ -z "$APK" ]; then echo "::error::No encontre el APK arm64"; exit 1; fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/clave.p12"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 "$APK" alineado.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/clave.p12" --ks-key-alias colibri \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --out Halcon.apk alineado.apk
+          "$BT/apksigner" verify --print-certs Halcon.apk | head -3
+          "$BT/aapt2" dump badging Halcon.apk | head -2 || true
+          rm -f "$RUNNER_TEMP/clave.p12"
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${VER}-${{ github.run_number }}"
+          gh release create "$TAG" Halcon.apk \
+            --title "Halcon $VER (compilacion ${{ github.run_number }})" \
+            --notes "Basada en RethinkDNS $VER (variante F-Droid)."
+
+      - name: Guardar version compilada
+        run: |
+          echo "$VER" > ultima-version.txt
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add ultima-version.txt
+          git commit -m "Halcon $VER" || echo "Sin cambios"
+          git push
