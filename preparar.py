@@ -79,6 +79,10 @@ cambiar(G, r"isUniversalApk = true", "isUniversalApk = false", desc="isUniversal
 # splits cuando solo queda arm64; se quitan y manda la lista de splits
 cambiar(G, r'\n[ \t]*abiFilters\.addAll\(listOf\("arm64-v8a", "armeabi-v7a", "x86_64"\)\)', "",
         desc="abiFilters del ndk")
+# Sin firma de Gradle (la clave de Rethink no existe aqui); el workflow firma despues
+# con la clave colibri, igual que en Calandria
+cambiar(G, r'(\n[ \t]*)signingConfigs\.getByName\("config"\)', r"\1null",
+        desc="firma de release (config)")
 # La app se reconoce a si misma por su paquete (para no bloquearse sola)
 cambiar(f"{JAVA}/util/Constants.kt", r'RETHINK_PACKAGE = "com\.celzero\.bravedns"',
         f'RETHINK_PACKAGE = "{APP_ID}"', desc="RETHINK_PACKAGE")
