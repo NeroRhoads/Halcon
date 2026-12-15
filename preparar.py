@@ -44,6 +44,30 @@ def escribir(rel, texto):
     ruta.write_text(texto, encoding="utf-8")
 
 
+# 0. Repositorios de plugins (v0.5.8 solo buscaba en el portal de Gradle y no encontraba
+#    KSP; el RethinkDNS mas nuevo ya trae este bloque, entonces solo se agrega si falta)
+S = "settings.gradle.kts"
+ruta, t = leer(S)
+if "pluginManagement" not in t:
+    ruta.write_text("""pluginManagement {
+    repositories {
+        google {
+            content {
+                includeGroupByRegex("com\\\\.android.*")
+                includeGroupByRegex("com\\\\.google.*")
+                includeGroupByRegex("androidx.*")
+            }
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+""" + t, encoding="utf-8")
+    print("[0] repositorios de plugins agregados")
+else:
+    print("[0] repositorios de plugins: ya venian")
+
 # 1. ID de la app y solo arm64 (un APK mas ligero, compila mas rapido)
 G = "app/build.gradle.kts"
 cambiar(G, r'applicationId = "com\.celzero\.bravedns"', f'applicationId = "{APP_ID}"',
