@@ -75,6 +75,10 @@ cambiar(G, r'applicationId = "com\.celzero\.bravedns"', f'applicationId = "{APP_
 cambiar(G, r'include\("x86", "armeabi-v7a", "arm64-v8a", "x86_64"\)', 'include("arm64-v8a")',
         desc="lista de ABIs")
 cambiar(G, r"isUniversalApk = true", "isUniversalApk = false", desc="isUniversalApk")
+# Los filtros de ABI del ndk (solo para los simbolos de Crashlytics) chocan con la lista de
+# splits cuando solo queda arm64; se quitan y manda la lista de splits
+cambiar(G, r'\n[ \t]*abiFilters\.addAll\(listOf\("arm64-v8a", "armeabi-v7a", "x86_64"\)\)', "",
+        desc="abiFilters del ndk")
 # La app se reconoce a si misma por su paquete (para no bloquearse sola)
 cambiar(f"{JAVA}/util/Constants.kt", r'RETHINK_PACKAGE = "com\.celzero\.bravedns"',
         f'RETHINK_PACKAGE = "{APP_ID}"', desc="RETHINK_PACKAGE")
