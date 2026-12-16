@@ -88,7 +88,7 @@ cambiar(f"{JAVA}/util/Constants.kt", r'RETHINK_PACKAGE = "com\.celzero\.bravedns
         f'RETHINK_PACKAGE = "{APP_ID}"', desc="RETHINK_PACKAGE")
 print(f"[1] ID = {APP_ID}, solo arm64")
 
-# 2. Valores iniciales: DNS cifrado con Quad9 y red de casa fuera del tunel
+# 2. Valores iniciales: DNS cifrado con Quad9
 PS = f"{JAVA}/service/PersistentState.kt"
 cambiar(PS, r"withDefault<Int>\(AppConfig\.DnsType\.RETHINK_REMOTE\.type\)",
         "withDefault<Int>(AppConfig.DnsType.DOH.type)", desc="dnsType por defecto")
@@ -96,10 +96,9 @@ cambiar(PS, r'withDefault<String>\(context\.getString\(R\.string\.default_dns_na
         'withDefault<String>("Quad9 Secure")', desc="connectedDnsName por defecto")
 cambiar(PS, r"Constants\.DEFAULT_DNS_LIST\[1\]\.url", "Constants.DEFAULT_DNS_LIST[4].url",
         minimo=2, desc="DNS de respaldo (Rethink -> Quad9)")
-cambiar(PS, r'booleanPref\("private_ips"\)\.withDefault<Boolean>\(Utilities\.isPlayStoreFlavour\(\)\)',
-        'booleanPref("private_ips").withDefault<Boolean>(true)', desc="private_ips por defecto")
-cambiar(PS, r"privateIps = Utilities\.isPlayStoreFlavour\(\)", "privateIps = true",
-        desc="privateIps al restablecer")
+# "No enrutar IPs privadas" se queda APAGADO (como en el original): con "Bloquear conexiones
+# sin VPN" de Android, lo que sale fuera del tunel se bloquea, incluida la red de casa.
+# Asi la red de casa pasa por Halcon y funciona con el bloqueo encendido.
 _, t = leer(f"{JAVA}/util/Constants.kt")
 if 'DefaultDnsServer(4, "Quad9", "https://dns.quad9.net/dns-query"' not in t:
     falla("DEFAULT_DNS_LIST[4] ya no es Quad9")
@@ -122,7 +121,7 @@ con.execute("VACUUM")
 con.close()
 if n != 1:
     falla(f"no encontre Quad9 en DoHEndpoint de {dbs[0].name}")
-print("[2] DNS inicial Quad9 (DoH), red de casa fuera del tunel")
+print("[2] DNS inicial Quad9 (DoH)")
 
 # 3. Textos: "Rethink" -> "Halcón" en todos los idiomas, menos los que hablan del
 #    proyecto o los servicios reales de Rethink (su DNS, RPN/Plus, patrocinio, acerca de...)
