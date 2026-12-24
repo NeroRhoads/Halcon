@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   revisar:
@@ -41,6 +42,22 @@ jobs:
             echo "compilar=false" >> "$GITHUB_OUTPUT"
             echo "Sin version nueva, no se compila."
           fi
+
+      - name: Borrar revisiones diarias anteriores que no compilaron
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Solo ejecuciones programadas, terminadas bien y en las que se salto "compilar".
+          # La de hoy no se borra (sigue corriendo); las compilaciones de verdad y las fallidas se quedan.
+          IDS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=schedule&status=success&per_page=100" \
+            --jq '.workflow_runs[].id') || IDS=""
+          for ID in $IDS; do
+            [ "$ID" = "$GITHUB_RUN_ID" ] && continue
+            C=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ID/jobs" --jq '[.jobs[] | select(.name=="compilar") | .conclusion][0]') || continue
+            if [ "$C" = "skipped" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$ID" && echo "Borrada la revision $ID" || true
+            fi
+          done
 
   compilar:
     needs: revisar
