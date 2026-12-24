@@ -262,4 +262,346 @@ for nombre, color in COLORES.items():
             lambda m, c=color: m.group(1) + c + m.group(2), desc=f"color {nombre}")
 print(f"[6] tema Halcon ({len(COLORES)} colores)")
 
+# 7. Puente de la red de casa: Halcon escucha puertos TCP en la IP del Wi-Fi y pasa cada
+#    conexion a 127.0.0.1 del mismo puerto. Sirve para que otros equipos de la casa se
+#    conecten a un servidor del telefono con "Bloquear conexiones sin VPN" encendido:
+#    Halcon no pasa por su propio tunel y Android siempre lo deja salir.
+PUENTE = r'''package com.celzero.bravedns.service
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Log
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/** Halcon: puente de la red de casa (solo Wi-Fi, solo equipos de la misma red). */
+object HalconPuente {
+    private const val TAG = "HalconPuente"
+    private const val PREFS = "halcon_puente"
+    private const val CLAVE = "puertos"
+
+    @Volatile private var activo = false
+    @Volatile private var hilo: Thread? = null
+    @Volatile private var ipActual: Inet4Address? = null
+    @Volatile private var prefijo = 24
+    private val servidores = ConcurrentHashMap<Int, ServerSocket>()
+    private val pool = Executors.newCachedThreadPool { r ->
+        Thread(r, "halcon-puente").apply { isDaemon = true }
+    }
+
+    fun puertos(ctx: Context): List<Int> {
+        val texto = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(CLAVE, "") ?: ""
+        return normalizar(texto)
+    }
+
+    fun textoPuertos(ctx: Context): String = puertos(ctx).joinToString(",")
+
+    fun guardar(ctx: Context, texto: String) {
+        val lista = normalizar(texto).joinToString(",")
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(CLAVE, lista).apply()
+        hilo?.interrupt()
+    }
+
+    private fun normalizar(texto: String): List<Int> =
+        texto.split(',', ' ', ';', '\n')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it in 1..65535 }
+            .distinct()
+            .take(20)
+
+    @Synchronized
+    fun iniciar(ctx: Context) {
+        if (activo) return
+        activo = true
+        val app = ctx.applicationContext
+        hilo = Thread(Runnable { bucle(app) }, "halcon-puente-control").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    @Synchronized
+    fun detener() {
+        activo = false
+        hilo?.interrupt()
+        hilo = null
+        cerrarTodo()
+    }
+
+    private fun bucle(ctx: Context) {
+        while (activo) {
+            try {
+                revisar(ctx)
+            } catch (e: Exception) {
+                Log.w(TAG, "revisar: ${e.message}")
+            }
+            try {
+                Thread.sleep(10_000)
+            } catch (_: InterruptedException) {
+                // aviso de cambio de puertos o de detener
+            }
+        }
+        cerrarTodo()
+    }
+
+    private fun revisar(ctx: Context) {
+        val lista = puertos(ctx)
+        val wifi = if (lista.isEmpty()) null else ipWifi(ctx)
+        if (wifi == null) {
+            cerrarTodo()
+            ipActual = null
+            return
+        }
+        if (wifi.first != ipActual || wifi.second != prefijo) {
+            cerrarTodo()
+            ipActual = wifi.first
+            prefijo = wifi.second
+        }
+        for (p in servidores.keys.toList()) {
+            if (p !in lista) cerrar(p)
+        }
+        for (p in lista) {
+            if (!servidores.containsKey(p)) abrir(wifi.first, p)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun ipWifi(ctx: Context): Pair<Inet4Address, Int>? {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+        for (red in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(red) ?: continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            val lp = cm.getLinkProperties(red) ?: continue
+            for (la in lp.linkAddresses) {
+                val a = la.address
+                if (a is Inet4Address && a.isSiteLocalAddress) return a to la.prefixLength
+            }
+        }
+        return null
+    }
+
+    private fun abrir(ip: Inet4Address, puerto: Int) {
+        val ss = ServerSocket()
+        try {
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress(ip, puerto), 50)
+        } catch (e: IOException) {
+            Log.w(TAG, "no pude escuchar en ${ip.hostAddress}:$puerto (${e.message})")
+            cerrarSilencio(ss)
+            return
+        }
+        servidores[puerto] = ss
+        Log.i(TAG, "escuchando en ${ip.hostAddress}:$puerto")
+        pool.execute {
+            while (!ss.isClosed) {
+                val cliente = try {
+                    ss.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                if (!enMiRed(cliente.inetAddress)) {
+                    Log.w(TAG, "rechazado ${cliente.inetAddress?.hostAddress} (no es de la red de casa)")
+                    cerrarSilencio(cliente)
+                    continue
+                }
+                atender(cliente, puerto)
+            }
+        }
+    }
+
+    private fun enMiRed(otra: InetAddress?): Boolean {
+        val mia = ipActual ?: return false
+        if (otra !is Inet4Address) return false
+        val a = mia.address
+        val b = otra.address
+        var bits = prefijo
+        for (i in 0 until 4) {
+            val m = when {
+                bits >= 8 -> 0xFF
+                bits <= 0 -> 0
+                else -> (0xFF shl (8 - bits)) and 0xFF
+            }
+            if ((a[i].toInt() and m) != (b[i].toInt() and m)) return false
+            bits -= 8
+        }
+        return true
+    }
+
+    private fun atender(cliente: Socket, puerto: Int) {
+        pool.execute {
+            val destino = Socket()
+            try {
+                destino.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), puerto), 5000)
+                cliente.tcpNoDelay = true
+                destino.tcpNoDelay = true
+                val ida = pool.submit(Runnable { copiar(cliente, destino) })
+                copiar(destino, cliente)
+                ida.get()
+            } catch (e: Exception) {
+                Log.w(TAG, "puerto $puerto: ${e.message}")
+            } finally {
+                cerrarSilencio(cliente)
+                cerrarSilencio(destino)
+            }
+        }
+    }
+
+    private fun copiar(de: Socket, a: Socket) {
+        val buf = ByteArray(65536)
+        try {
+            val entrada = de.getInputStream()
+            val salida = a.getOutputStream()
+            while (true) {
+                val n = entrada.read(buf)
+                if (n < 0) break
+                salida.write(buf, 0, n)
+                salida.flush()
+            }
+        } catch (_: IOException) {
+        } finally {
+            try {
+                a.shutdownOutput()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun cerrar(puerto: Int) {
+        servidores.remove(puerto)?.let { cerrarSilencio(it) }
+    }
+
+    private fun cerrarTodo() {
+        for (p in servidores.keys.toList()) cerrar(p)
+    }
+
+    private fun cerrarSilencio(c: java.io.Closeable?) {
+        try {
+            c?.close()
+        } catch (_: Exception) {
+        }
+    }
+}
+'''
+escribir(f"{JAVA}/service/HalconPuente.kt", PUENTE)
+
+# El puente arranca y se detiene con la VPN de Halcon
+cambiar(f"{JAVA}/service/BraveVPNService.kt", r"(override fun onCreate\(\) \{\n)",
+        r"\1        HalconPuente.iniciar(this)\n", desc="onCreate del servicio VPN")
+cambiar(f"{JAVA}/service/BraveVPNService.kt", r"(override fun onDestroy\(\) \{\n)",
+        r"\1        HalconPuente.detener()\n", desc="onDestroy del servicio VPN")
+
+# Opcion en Configurar -> Red, debajo de "No enrutar IPs privadas"
+FILA = """
+                <com.google.android.material.divider.MaterialDivider
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="56dp"
+                    android:layout_marginTop="5dp"
+                    android:layout_marginEnd="16dp"
+                    android:layout_marginBottom="5dp" />
+
+                <RelativeLayout
+                    android:id="@+id/halcon_puente_rl"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="?android:attr/selectableItemBackground"
+                    android:paddingTop="15dp"
+                    android:paddingBottom="15dp">
+
+                    <androidx.appcompat.widget.AppCompatImageView
+                        android:id="@+id/halcon_puente_icon"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_centerVertical="true"
+                        android:layout_marginStart="5dp"
+                        android:layout_marginTop="5dp"
+                        android:layout_marginEnd="5dp"
+                        android:layout_marginBottom="5dp"
+                        android:alpha="0.5"
+                        android:padding="10dp"
+                        android:src="@drawable/ic_private_network" />
+
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_centerVertical="true"
+                        android:layout_toEndOf="@id/halcon_puente_icon"
+                        android:paddingEnd="16dp"
+                        android:orientation="vertical">
+
+                        <androidx.appcompat.widget.AppCompatTextView
+                            style="@style/TextAppearance.Material3.BodyLarge.Emphasized"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Puertos de la red de casa" />
+
+                        <androidx.appcompat.widget.AppCompatTextView
+                            android:id="@+id/halcon_puente_desc"
+                            style="@style/TextAppearance.Material3.BodyMedium"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:paddingTop="3dp"
+                            android:textColor="?attr/colorOnSurfaceVariant" />
+                    </LinearLayout>
+
+                </RelativeLayout>
+"""
+LAYOUT = "app/src/full/res/layout/activity_tunnel_settings.xml"
+cambiar(LAYOUT,
+        r'(?s)(android:id="@\+id/settings_activity_lan_traffic_switch".*?</RelativeLayout>\n)',
+        lambda m: m.group(1) + FILA, desc="fila de 'No enrutar IPs privadas'")
+
+ACT = f"{JAVA}/ui/activity/TunnelSettingsActivity.kt"
+cambiar(ACT, r"(\nimport android\.widget\.Toast\n)",
+        r"\1import android.widget.EditText\nimport android.text.InputType\n"
+        r"import com.celzero.bravedns.service.HalconPuente\n", desc="imports de la pantalla Red")
+cambiar(ACT, r"(    private fun initView\(\) \{\n)", r'''    private fun halconPuenteMostrar() {
+        val p = HalconPuente.textoPuertos(this)
+        b.halconPuenteDesc.text = if (p.isEmpty()) {
+            "Apagado. Deja que otros equipos de la casa se conecten a un servidor de este teléfono."
+        } else {
+            "Puertos: $p (solo Wi-Fi, solo equipos de tu red; se pasan a 127.0.0.1)"
+        }
+    }
+
+    private fun halconPuenteDialogo() {
+        val campo = EditText(this)
+        campo.inputType = InputType.TYPE_CLASS_TEXT
+        campo.hint = "8003,8080,3000"
+        campo.setText(HalconPuente.textoPuertos(this))
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val caja = LinearLayout(this)
+        caja.setPadding(pad, pad / 2, pad, 0)
+        caja.addView(campo, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        MaterialAlertDialogBuilder(this, R.style.App_Dialog_NoDim)
+            .setTitle("Puertos de la red de casa")
+            .setMessage("Halcón escucha estos puertos TCP en el Wi-Fi y pasa cada conexión a 127.0.0.1 del mismo puerto. Solo acepta equipos de tu misma red. Sepáralos con comas; vacío = apagado.")
+            .setView(caja)
+            .setPositiveButton("Guardar") { _, _ ->
+                HalconPuente.guardar(this, campo.text.toString())
+                halconPuenteMostrar()
+            }
+            .setNeutralButton("Apagar") { _, _ ->
+                HalconPuente.guardar(this, "")
+                halconPuenteMostrar()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+\1        halconPuenteMostrar()
+''', desc="initView de la pantalla Red")
+cambiar(ACT, r"(    private fun setupClickListeners\(\) \{\n)",
+        r"\1        b.halconPuenteRl.setOnClickListener { halconPuenteDialogo() }\n",
+        desc="setupClickListeners de la pantalla Red")
+print("[7] puente de la red de casa (Configurar -> Red -> Puertos de la red de casa)")
+
 print("Listo: codigo preparado para Halcon")
